@@ -123,6 +123,142 @@ Tool Dispatcher 解析工具调用请求，执行对应的本地函数，并将�
 
 这种机制使 Agent 具备基于环境反馈的基本错误恢复与自主纠错能力。
 
+### 2.7 安全机制（Security Mechanism）
+
+由于 Coding Agent 具备文件操作、命令执行等与外部环境交互的能力，仅依赖大语言模型自身的行为约束无法保证系统安全。因此，本项目在**模型决策**与**工具执行**之间建立了多层安全边界：
+
+| 安全边界 | 控制手段 | 防范风险 |
+| :--- | :--- | :--- |
+| 工具级权限 | `allowed_tools` 两阶段校验 | 越权调用工具 |
+| 文件系统 | 目录边界、类型、符号链接检查 | 路径遍历、越界访问 |
+| 命令执行 | 命令白名单 + `shell=False` | 任意命令执行 |
+| 人工确认 | 敏感操作前 HITL 确认 | 未经许可的修改 |
+| 一致性检查 | 写入前比对原始内容 | 覆盖并发修改 |
+| 资源限制 | 迭代轮数、超时、大小与输出截断 | 无限循环、上下文膨胀 |
+
+#### 工具级权限控制
+
+不同工作流通过 `allowed_tools` 声明其可使用的工具集合，权限控制覆盖两个阶段：
+
+| 阶段 | 对应实现 | 行为 |
+| :--- | :--- | :--- |
+| 模型调用阶段 | `call_model()` | 按 `allowed_tools` 过滤 Tool Schema，限定模型可见的工具范围 |
+| 工具执行阶段 | `run_agent()` | 再次校验 `function_call`，拒绝未经授权的工具调用 |
+
+各工作流的权限划分如下：
+
+| 工作流 | `allowed_tools` | 权限范围 |
+| :--- | :--- | :--- |
+| 默认 Agent | `None`（全部工具） | 读取、写入与执行 |
+| `/plan` | `PLAN_TOOLS` | 只读（`read_file`、`list_dir`、`search_files`） |
+| `/repair` | `REPAIR_TOOLS` | 读取 + `edit_file`，且禁止修改 `tests/` |
+| `/apply` | `APPLY_TOOLS` | 读取 + 写入，不包含命令执行 |
+
+```text
+allowed_tools ──▶ 过滤 Tool Schema ──▶ LLM
+                                       │
+                                 function_call
+                                       ▼
+                          再次校验工具权限 ──▶ Dispatcher
+```
+
+这种设计体现了**最小权限原则**（Principle of Least Privilege）与**纵深防御**（Defense in Depth）的思想，避免将系统安全完全依赖于模型自身的行为约束。
+
+#### 文件系统访问控制
+
+文件操作工具统一通过路径解析与边界检查，确保目标位于当前项目目录之内：
+
+```python
+root = Path.cwd().resolve()
+target = (root / path).resolve()
+
+if not target.is_relative_to(root):
+    return "Error: Access outside project is denied"
+```
+
+在此基础之上，不同文件操作还设置了以下限制：
+
+| 限制项 | 说明 |
+| :--- | :--- |
+| 项目目录边界 | 所有文件操作均需通过 `is_relative_to()` 检查 |
+| 文件类型 | 读写删仅允许 `.py`、`.md`、`.txt` |
+| 符号链接 | `search_files` 跳过符号链接；`delete_file` 拒绝删除符号链接 |
+| 受保护目录 | `/repair` 通过 `blocked_edit_dirs=("tests",)` 禁止修改测试文件 |
+| 数量与大小 | `read_file` 截断至 10000 字符；`list_dir` 最多 100 条；`search_files` 最多 20 条匹配 |
+
+这些机制用于降低路径遍历、越界访问及意外文件修改等风险。
+
+#### 命令执行控制
+
+Shell 工具采用严格的命令白名单（Allowlist）机制，仅允许执行预先定义的命令及参数组合：
+
+| 命令 | 参数 |
+| :--- | :--- |
+| `pwd` | 无 |
+| `ls` | 无 / `-la` |
+| `git status --short` | 固定参数 |
+
+命令先经 `shlex.split()` 解析为参数列表，再以元组形式与白名单精确匹配，参数数量或顺序不符的调用一律拒绝。执行阶段使用 `subprocess.run()` 的 `shell=False` 模式，避免 Shell 解释管道、重定向等特殊语法，并设置 15 秒超时与输出截断。
+
+#### 人工确认机制
+
+文件创建、修改、删除以及命令执行等操作，均需用户确认后才会真正执行：
+
+| 工具 | 确认内容 |
+| :--- | :--- |
+| `edit_file` | 打印 Unified Diff，展示即将发生的变更 |
+| `write_file` | 展示新文件路径与内容预览 |
+| `delete_file` | 展示待删除文件路径 |
+| `run_shell` | 展示工作目录与完整命令 |
+| `run_tests` | 提示将执行项目测试代码 |
+
+对于文件修改操作，系统首先生成 Unified Diff：
+
+```diff
+--- a/calculator.py
++++ b/calculator.py
+@@ -1,2 +1,2 @@
+ def add(a, b):
+-    return a - b
++    return a + b
+```
+
+只有用户输入 `y` 后，变更才会落地。这种机制体现了 **Human-in-the-Loop（HITL）** 的设计思想，使用户保留对敏感操作的最终控制权。
+
+#### 文件一致性检查
+
+在等待用户确认文件修改期间，文件可能被其他程序或用户修改。因此，系统在真正写入文件之前会重新读取文件内容，并与确认前保存的原始字节进行比较：
+
+- 内容一致：应用修改；
+- 内容已变化：拒绝执行本次修改，避免覆盖其他操作产生的更新。
+
+删除操作同样会在确认后重新校验文件状态。这种设计借鉴了**乐观并发控制**（Optimistic Concurrency Control）的思想，但尚未具备完整的原子提交保证。
+
+#### 资源与迭代限制
+
+系统通过以下限制降低无限循环、长时间执行及上下文过度增长等风险：
+
+| 限制项 | 取值 | 对应实现 |
+| :--- | :--- | :--- |
+| 最大迭代轮数 | 默认 10，工作流 8 | `run_agent(max_steps=...)` |
+| Shell 命令超时 | 15 秒 | `tools/shell_ops.py` |
+| pytest 超时 | 30 秒 | `tools/pytest_ops.py` |
+| 单文件编辑大小 | 1 MB | `edit_file()` |
+| 新文件内容大小 | 100 KB | `write_file()` |
+| 工具输出长度 | 截断至 10000 字符 | Shell 与 pytest 输出 |
+
+#### 安全边界与局限性
+
+当前项目的安全机制主要基于**应用层权限控制**与**人工确认**，尚未实现操作系统级沙箱隔离。未来可以从以下方向进一步完善：
+
+- 引入独立的权限管理模块与分层权限配置；
+- 增加文件冲突检测与合并机制；
+- 基于容器技术提供隔离的执行环境。
+
+> LLM 负责决策，权限策略负责授权，用户保留敏感操作的最终控制权。
+
 ---
 
 核心源码：[agent.py](./agent.py)、[tools/schemas.py](./tools/schemas.py)、[tools/dispatcher.py](./tools/dispatcher.py)
+
+安全机制源码：[tools/file_ops.py](./tools/file_ops.py)、[tools/shell_ops.py](./tools/shell_ops.py)、[tools/pytest_ops.py](./tools/pytest_ops.py)、[workflows/repair.py](./workflows/repair.py)
