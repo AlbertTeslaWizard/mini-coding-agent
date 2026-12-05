@@ -259,6 +259,287 @@ Shell 工具采用严格的命令白名单（Allowlist）机制，仅允许执�
 
 ---
 
+### 2.8 工作流机制（Workflow System）
+
+虽然 Agent Loop 能够通过大语言模型自主进行任务分析、工具调用与多轮迭代，但对于具有明确执行流程的任务，完全依赖模型自主决策可能导致执行顺序不确定、验证环节缺失以及资源浪费等问题。
+
+因此，本项目在通用 Agent Loop 的基础上引入了工作流机制（Workflow）：通过确定性的程序逻辑控制整体任务流程，将需要智能分析与决策的部分交给大语言模型。
+
+#### Agent 与 Workflow
+
+| 对比维度 | Agent | Workflow |
+| :--- | :--- | :--- |
+| 控制逻辑 | 由 LLM 动态决策 | 由程序预先定义 |
+| 执行路径 | 动态、不确定 | 相对确定 |
+| 灵活性 | 较高 | 相对较低 |
+| 可预测性 | 相对较低 | 较高 |
+| 适用场景 | 开放式编程任务 | 具有明确流程的任务 |
+
+本项目采用 Agent 与 Workflow 相结合的设计方式。各工作流复用统一的 `run_agent()`，通过任务指令、工具权限、上下文及终止条件等参数控制 Agent 的行为。
+
+```text
+                         User Input
+                              │
+                           main.py
+                              │
+        ┌─────────────┬───────┴───────┬─────────────┐
+        ▼             ▼               ▼             ▼
+     Default        /plan          /repair       /apply
+        │             │               │             │
+        └─────────────┴───────┬───────┴─────────────┘
+                              ▼
+                         Agent Loop
+                              │
+                              ▼
+                         Tool System
+```
+
+> Workflow 负责流程编排与状态控制，LLM 负责智能分析与决策，外部工具负责执行与结果验证。
+
+#### 内置工作流
+
+| 工作流 | 对应实现 | 核心职责 |
+| :--- | :--- | :--- |
+| Plan Workflow | `workflows/plan.py` | 只读分析项目并生成实施计划 |
+| Repair Workflow | `workflows/repair.py` | 基于 pytest 反馈进行迭代式代码修复 |
+| Apply Workflow | `workflows/apply.py` | 执行经过用户审阅的实施计划 |
+
+三个工作流均复用 `run_agent()`，避免重复实现模型调用、工具调度和上下文管理逻辑，体现了关注点分离（Separation of Concerns）与代码复用的设计思想。
+
+#### Plan Workflow（规划工作流）
+
+用户通过 `/plan <task>` 启动规划工作流。
+
+该工作流使用独立的 History，并通过 `PLAN_TOOLS` 将 Agent 的工具权限限制在只读操作范围内：
+
+- `list_dir`
+- `search_files`
+- `read_file`
+
+Agent 根据用户任务检查项目结构与相关源码，并生成包含以下内容的实施计划：
+
+1. 当前代码的分析结果；
+2. 需要修改的文件及原因；
+3. 具体实施步骤及顺序；
+4. 修改完成后的验证方式。
+
+规划阶段不允许修改文件、执行 Shell 命令或运行测试。这一限制同时作用于 Tool Schema 过滤与工具执行前的权限校验，而非仅依赖 Prompt 约束。
+
+通过将规划与执行分离，用户可以在实际代码修改发生之前审阅技术方案，减少因需求理解偏差或不合理设计造成的返工。
+
+#### Repair Workflow（修复工作流）
+
+用户通过 `/repair <task>` 启动测试驱动的代码修复流程。该工作流首先执行 pytest，根据测试返回码判断是否需要进入修复阶段。
+
+| pytest 返回码 | 工作流行为 |
+| :--- | :--- |
+| `0` | 所有现有测试通过，提示用户先添加失败的回归测试 |
+| `1` | 存在失败测试，进入修复流程 |
+| 其他返回码或无法解析 | 停止工作流并报告测试异常 |
+
+进入修复阶段后，Workflow 将当前测试输出与用户任务提供给 Agent。Agent 分析失败原因并修改相关源码，随后由 Workflow 重新执行 pytest，验证修改结果。
+
+```text
+                        Initial Test
+                              │
+                        Tests failed?
+                    ┌─────────┴─────────┐
+                   No                  Yes
+                    │                   │
+                  Stop                  │
+                                        │
+                                        ▼
+                        ┌───────────────────────────────┐
+                        │          Repair Loop          │◀────────┐
+                        │   ┌───────────────────────┐   │         │
+                        │   │      Agent Loop       │   │         │
+                        │   │      max_steps=8      │   │         │
+                        │   └───────────────────────┘   │         │
+                        └───────────────┬───────────────┘         │
+                                        ▼                         │
+                                   Run pytest                     │
+                                        │                         │
+                                  Tests passed?                   │
+                              ┌─────────┴─────────┐               │
+                             Yes                  No               │
+                              │                   │               │
+                           Success          Budget left?          │
+                                          ┌───────┴───────┐       │
+                                         No              Yes      │
+                                          │               │       │
+                                          │               └───────┘
+                                          │
+                                       Failed
+```
+
+上述流程图展示正常修复路径，省略测试异常、用户拒绝执行测试及 Agent 步数耗尽等提前退出分支。
+
+为防止 Agent 通过修改测试文件使测试通过，修复工作流通过 `REPAIR_TOOLS` 限制工具权限（仅保留读取类工具与 `edit_file`），并通过 `blocked_edit_dirs=("tests",)` 禁止修改 `tests/` 目录中的文件。
+
+pytest 的执行时机由 Workflow 控制，而不是由 LLM 自主决定。修复成功与否以实际测试返回码为判断依据，而非模型对任务完成情况的主观描述。
+
+#### 双层循环机制（Dual-loop Mechanism）
+
+Repair Workflow 采用双层循环结构：
+
+| 对比维度 | 外层 Repair Loop | 内层 Agent Loop |
+| :--- | :--- | :--- |
+| 对应实现 | `repair_workflow()` | `run_agent()` |
+| 控制参数 | `max_attempts=3` | `max_steps=8` |
+| 控制粒度 | 一次修复尝试 | 一轮模型决策 |
+| 反馈来源 | pytest 测试结果 | 工具执行结果 |
+| 核心职责 | 修复流程控制与结果验证 | 问题分析与工具调用 |
+
+外层循环负责控制修复尝试次数，并根据测试反馈决定是否进入下一轮修复；内层循环负责具体的代码分析、工具调用与文件修改。
+
+默认配置下，整个 Repair Workflow 的资源调用次数上界为：
+
+| 资源 | 最大逻辑调用次数 |
+| :--- | :--- |
+| LLM 调用 | `3 × 8 = 24` |
+| pytest 调用 | `1 + 3 = 4` |
+
+其中，pytest 调用次数包括一次初始测试以及最多三次修复后验证；LLM 调用次数不包含 SDK 层的自动重试请求。若测试提前通过，实际调用次数会低于该上界。
+
+如果测试通过，工作流提前结束；如果 Agent 耗尽最大迭代步数仍未正常结束，工作流直接停止。
+
+相比将全部推理预算分配给单次 Agent Loop，双层循环能够在正常修复轮次之间提供阶段性的外部验证与反馈，使 Agent 有机会及时调整修复策略，减少在错误方向上持续消耗计算资源的风险。
+
+这一设计形成了两个不同粒度的闭环反馈系统：
+
+- 内层闭环：模型决策 → 工具执行 → 环境反馈；
+- 外层闭环：代码修复 → 测试验证 → 策略调整。
+
+#### 跨修复轮次的上下文管理
+
+Repair Workflow 在外层循环开始前初始化 History，并在各次修复尝试之间共享该 History。以下为外层循环的核心结构（节选）：
+
+```python
+history = []
+
+for attempt in range(1, max_attempts + 1):
+    instruction = f"""
+        ...
+        User task: {task}
+        Current pytest output: {test_result}
+    """
+
+    agent_answer = run_agent(
+        client=client,
+        task=instruction,
+        history=history,                    # 跨轮次共享
+        max_steps=8,
+        allowed_tools=REPAIR_TOOLS,
+        blocked_edit_dirs=("tests",),
+    )
+
+    test_result = run_tests()               # 由 Workflow 重新验证
+```
+
+共享 History 使 Agent 能够利用之前的修复记录、工具执行结果及测试反馈，降低重复分析与重复尝试相同修复方案的可能性。
+
+但随着修复轮次增加，历史上下文也会不断增长，带来额外的 Token 消耗、推理开销以及错误信息累积等问题。未来可以通过上下文压缩（Context Compression）保留关键修复经验，同时降低上下文资源开销。
+
+#### Apply Workflow（执行工作流）
+
+用户在审阅 `/plan` 生成的计划之后，可以通过 `/apply` 启动执行工作流。
+
+规划与执行阶段通过以下数据结构传递状态：
+
+```python
+@dataclass(frozen=True)
+class PendingPlan:
+    task: str
+    text: str
+```
+
+| 字段 | 作用 |
+| :--- | :--- |
+| `task` | 保存原始用户任务 |
+| `text` | 保存 Agent 生成的实施计划 |
+
+`PendingPlan` 使用不可变数据类设计，降低计划在运行过程中被意外修改的风险。
+
+```text
+                          User Task
+                              │
+                              ▼
+                  Plan Workflow (read-only)
+                              │
+                              ▼
+                   PendingPlan(task, text)
+                              │
+                              ▼
+                        Human Review
+                              │
+                              ▼
+                  /apply (explicit command)
+                              │
+                              ▼
+                Apply Workflow (read & write)
+                              │
+                              ▼
+               Human Approval for File Changes
+                              │
+                              ▼
+                      Execution Result
+```
+
+待执行计划由 `main.py` 中的 `pending_plan` 保存，生命周期限定在当前 CLI 会话内：
+
+- 新的 `/plan` 请求会清除之前的待执行计划；
+- 没有待执行计划时，系统拒绝执行 `/apply`；
+- 执行 `/apply` 时，系统先消费并清除当前待执行计划，再调用执行工作流。
+
+Plan Workflow 与 Apply Workflow 不共享完整的 History，而是通过 `PendingPlan` 传递原始任务与实施计划。执行阶段重新初始化 History，并要求 Agent 在修改文件之前重新读取相关源码。
+
+Apply Workflow 允许文件读取、创建、修改与删除，但不允许执行 Shell 命令或运行测试。`APPLY_TOOLS` 中包含读取与写入类工具，但明确排除了 `run_shell` 与 `run_tests`。
+
+对于敏感文件操作，系统仍然保留操作级人工确认机制。通过 `stop_on_file_change_rejection=True`，当用户拒绝某次文件变更时，Agent Loop 将停止执行，但之前已经批准并完成的文件变更会被保留。
+
+因此，当前系统具备两个层次的人工控制机制：
+
+| 控制层次 | 实现方式 | 控制目标 |
+| :--- | :--- | :--- |
+| 任务级 | `/plan` → `/apply` | 用户决定是否接受整体实施方案 |
+| 操作级 | 文件变更人工确认 | 用户决定是否允许具体文件操作 |
+
+这种设计将规划与执行解耦，使 Agent 的智能决策过程更加可控。
+
+#### 工作流状态一致性与局限性
+
+由于规划阶段与执行阶段之间存在时间间隔，相关文件可能被用户或其他程序修改，导致原有实施计划与当前项目状态不一致。
+
+当前 Apply Workflow 通过 Prompt 要求 Agent：
+
+- 在修改文件之前重新读取相关源码；
+- 当计划不再适用于当前文件状态时，停止执行并说明原因；
+- 将文件修改限制在用户审阅的计划范围内。
+
+但是，这些约束主要依赖 LLM 的指令遵循能力，尚未实现基于文件快照的工作流级确定性一致性检查，也未实现计划中文件操作范围的结构化强制校验。
+
+现有的文件操作级一致性检查与工作流级一致性检查具有不同的职责：
+
+| 一致性层次 | 检查范围 | 当前实现 |
+| :--- | :--- | :--- |
+| 文件操作级 | 用户确认操作期间的文件状态变化 | 本地文件状态检查 |
+| 工作流级 | Plan 与 Apply 阶段之间的环境状态变化 | 主要依赖 Prompt |
+
+未来可以从以下方向进一步完善工作流机制：
+
+- **环境快照（Snapshot）：** 记录规划阶段相关文件的内容指纹，在执行计划之前进行确定性比较；
+- **结构化计划（Structured Plan）：** 将自然语言计划扩展为包含文件、操作类型及依赖关系的结构化数据；
+- **上下文压缩（Context Compression）：** 降低多轮修复过程中不断增长的上下文开销；
+- **资源预算管理（Resource Budget Management）：** 引入全局 Token、时间及工具调用预算；
+- **自适应资源分配（Adaptive Resource Allocation）：** 根据实际修复进展动态分配 Agent 迭代预算；
+- **检查点与回滚（Checkpoint & Rollback）：** 支持修复失败后的状态恢复与工作流级变更管理。
+
+> 将确定性的流程控制与结果验证交给程序，将不确定性的分析与决策交给 LLM，并将敏感操作的最终控制权保留给用户。
+
+---
+
 核心源码：[agent.py](./agent.py)、[tools/schemas.py](./tools/schemas.py)、[tools/dispatcher.py](./tools/dispatcher.py)
 
 安全机制源码：[tools/file_ops.py](./tools/file_ops.py)、[tools/shell_ops.py](./tools/shell_ops.py)、[tools/pytest_ops.py](./tools/pytest_ops.py)、[workflows/repair.py](./workflows/repair.py)
+
+工作流源码：[main.py](./main.py)、[workflows/plan.py](./workflows/plan.py)、[workflows/repair.py](./workflows/repair.py)、[workflows/apply.py](./workflows/apply.py)、[agent.py](./agent.py)
