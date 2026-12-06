@@ -536,6 +536,222 @@ Apply Workflow 允许文件读取、创建、修改与删除，但不允许执�
 
 > 将确定性的流程控制与结果验证交给程序，将不确定性的分析与决策交给 LLM，并将敏感操作的最终控制权保留给用户。
 
+### 2.9 变更管理与回滚机制（Change Management & Rollback Mechanism）
+
+由于大语言模型的决策具有不确定性，即使文件修改经过用户确认，也无法保证修改结果完全符合用户预期。
+
+因此，本项目引入了基于**文件快照与变更栈**的变更管理机制，通过记录文件操作前后的状态，实现对已执行文件变更的追踪与安全撤销。
+
+#### 变更管理架构
+
+| 组成部分 | 对应实现 | 职责 |
+| :--- | :--- | :--- |
+| Change State | `main.py` | 维护会话级变更记录 |
+| Change Propagation | Workflow、Agent Loop、Dispatcher | 传递变更记录 |
+| Change Recording | `tools/file_ops.py` | 执行文件操作并记录变更 |
+| Change Representation | `tools/change_log.py` | 定义文件变更数据结构 |
+| Undo Mechanism | `undo_last_change()` | 执行安全撤销 |
+
+```text
+main.py
+   │
+   │ apply_changes
+   ▼
+Apply Workflow
+   │
+   ▼
+Agent Loop
+   │
+   ▼
+Tool Dispatcher
+   │
+   ▼
+File Operation
+   │
+   │ append(FileChange)
+   ▼
+Change Stack
+   │
+   │ /undo
+   ▼
+Restore File State
+```
+
+变更记录由 `main.py` 统一维护，并通过可选参数 `changes` 逐层传递至工作流、Agent Loop、工具分派器与文件操作函数，实现状态管理与文件操作的解耦。
+
+当前仅记录 `/apply` 工作流中成功执行的文件变更；普通对话与 `/repair` 工作流不传入变更列表，因此不会产生撤销记录。
+
+#### 文件变更的抽象表示（Change Representation）
+
+本项目通过统一的数据结构描述文件状态转换：
+
+```python
+@dataclass(frozen=True)
+class FileChange:
+    path: Path
+    before: bytes | None
+    after: bytes | None
+```
+
+其中，`before` 和 `after` 分别表示操作前后的文件状态，`None` 表示文件不存在。
+
+| 操作 | Before | After | 逆操作 |
+| :--- | :--- | :--- | :--- |
+| Create | `None` | `bytes` | 删除文件 |
+| Edit | `bytes` | `bytes` | 恢复原始内容 |
+| Delete | `bytes` | `None` | 重新创建文件 |
+
+操作类型可以通过 `before` 和 `after` 的组合推导，无需额外保存 `operation` 字段，从而减少冗余状态。
+
+`frozen=True` 限制变更记录创建后的字段修改，降低历史状态被意外篡改的风险。
+
+> 文件操作的本质是状态转换，撤销操作则是对历史状态的恢复。
+
+#### 文件快照机制（Snapshot Mechanism）
+
+本项目采用完整内容快照保存文件操作前后的状态。
+
+```python
+before = target.read_bytes()
+
+# Generate modified content
+
+target.write_bytes(after)
+
+if changes is not None:
+    changes.append(FileChange(target, before, after))
+```
+
+使用 `bytes` 而非 `str` 保存文件快照，可以避免文本编解码及换行符转换造成的信息丢失，实现文件内容的字节级恢复。
+
+这种设计体现了**备忘录模式（Memento Pattern）**的基本思想，即保存对象的历史状态，并在需要时恢复。
+
+当前快照仅包含文件路径与内容，不包含权限、时间戳等文件系统元数据。完整快照具有实现简单、恢复直接的优点，但会产生额外的内存开销。
+
+#### 栈式变更管理（Stack-based Change Management）
+
+系统通过 Python `list` 维护会话级变更栈：
+
+```python
+apply_changes: list[FileChange] = []
+```
+
+文件操作成功后，通过 `append()` 保存变更记录；执行 `/undo` 时读取栈顶记录，并在撤销成功后通过 `pop()` 移除该记录。
+
+```text
+        Change Stack
+
+    ┌─────────────────┐
+    │ V3 → V4         │ ◀── TOP
+    ├─────────────────┤
+    │ V2 → V3         │
+    ├─────────────────┤
+    │ V1 → V2         │
+    └─────────────────┘
+
+Forward: V1 → V2 → V3 → V4
+Undo:    V1 ← V2 ← V3 ← V4
+```
+
+该机制遵循 **LIFO（Last In, First Out）** 原则。
+
+由于后续修改可能依赖前序修改产生的状态，直接恢复较早的快照可能覆盖后续变更。栈式撤销能够按照状态转换的逆序恢复文件。
+
+若需要支持任意历史操作的选择性撤销，则需要进一步处理操作依赖、逆向差异计算与变更冲突。
+
+#### 变更记录与状态一致性（State Consistency）
+
+当前实现遵循先执行文件操作、后记录变更的原则：
+
+```python
+target.write_bytes(after)
+
+if changes is not None:
+    changes.append(FileChange(target, before, after))
+```
+
+然而，文件操作与变更记录更新是两个独立操作。
+
+| 执行顺序 | 潜在问题 |
+| :--- | :--- |
+| 先记录，后写入 | 写入失败时可能产生无效变更记录 |
+| 先写入，后记录 | 写入后、记录前发生异常可能导致变更未被记录 |
+
+仅调整执行顺序无法彻底解决状态一致性问题，其根本原因在于两个操作之间缺乏**原子性（Atomicity）**。
+
+此外，当前变更记录保存在内存中，尚不具备持久性与崩溃恢复能力。
+
+未来可以通过原子文件替换、补偿机制以及预写日志（Write-Ahead Logging，WAL）与恢复协议进一步提高可靠性。
+
+#### 安全撤销机制（Safe Undo Mechanism）
+
+文件在 Agent 完成修改之后，可能被用户或其他进程再次修改。因此，撤销操作不能无条件恢复历史快照。
+
+```text
+V1 ── Agent Edit ──▶ V2 ── External Edit ──▶ V3
+
+Expected State: V2
+Current State:  V3
+
+V3 != V2  →  Reject Undo
+```
+
+对于创建与修改操作的撤销，系统首先检查当前文件内容是否与 `after` 快照一致：
+
+```python
+if not target.is_file() or target.read_bytes() != change.after:
+    return (
+        f"Error: {relative_path} changed since /apply. "
+        "Nothing undone."
+    )
+
+if change.before is None:
+    target.unlink()
+else:
+    target.write_bytes(change.before)
+```
+
+删除操作的撤销则通过独占创建（`xb`）恢复文件。若原路径已被新文件占用，则拒绝覆盖：
+
+```python
+try:
+    with target.open("xb") as file:
+        file.write(change.before)
+except FileExistsError:
+    return f"Error: {relative_path} already exists. Nothing undone."
+```
+
+撤销之前，系统还会重新校验目标路径仍位于项目根目录内且不包含符号链接，避免撤销操作被用于访问项目之外的路径。
+
+若检测到外部修改，则拒绝撤销，避免覆盖用户的数据。撤销失败时，栈顶记录保持不变，用户可以在确认文件状态之后重试。
+
+这种设计借鉴了**乐观并发控制（Optimistic Concurrency Control，OCC）**的思想，即不提前锁定文件，而是在执行操作前验证状态一致性。
+
+| 对比维度 | 乐观并发控制 | 悲观并发控制 |
+| :--- | :--- | :--- |
+| 核心思想 | 检测冲突 | 提前限制并发访问 |
+| 实现机制 | 快照、版本号、条件提交 | 互斥锁、排他锁 |
+| 冲突处理 | 拒绝、重试或合并 | 阻塞等待 |
+
+然而，当前实现尚未保证状态检查与文件写入之间的原子性，仍然存在 **TOCTOU（Time-of-Check to Time-of-Use）** 竞态条件：
+
+```text
+Agent                         External Process
+  │                                  │
+  ├── Check File State               │
+  │                                  ├── Modify File
+  ├── Restore Snapshot               │
+  │                                  │
+```
+
+未来可以通过文件级锁将状态检查与写入纳入同一个临界区（Critical Section），并结合原子文件替换提高操作可靠性。
+
+需要注意，锁只能约束受到同一同步机制控制的执行者，原子文件替换也不能单独消除 TOCTOU 竞态条件。
+
+因此，当前机制能够检测常见的外部文件修改，但尚不具备严格的并发隔离与原子撤销保证。
+
+> 安全撤销不仅需要知道如何恢复历史状态，还需要判断当前环境是否允许安全地恢复该状态。
+
 ---
 
 核心源码：[agent.py](./agent.py)、[tools/schemas.py](./tools/schemas.py)、[tools/dispatcher.py](./tools/dispatcher.py)
@@ -543,3 +759,5 @@ Apply Workflow 允许文件读取、创建、修改与删除，但不允许执�
 安全机制源码：[tools/file_ops.py](./tools/file_ops.py)、[tools/shell_ops.py](./tools/shell_ops.py)、[tools/pytest_ops.py](./tools/pytest_ops.py)、[workflows/repair.py](./workflows/repair.py)
 
 工作流源码：[main.py](./main.py)、[workflows/plan.py](./workflows/plan.py)、[workflows/repair.py](./workflows/repair.py)、[workflows/apply.py](./workflows/apply.py)、[agent.py](./agent.py)
+
+变更管理源码：[main.py](./main.py)、[tools/change_log.py](./tools/change_log.py)、[tools/file_ops.py](./tools/file_ops.py)、[workflows/apply.py](./workflows/apply.py)
