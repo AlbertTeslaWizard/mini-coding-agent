@@ -803,6 +803,172 @@ Agent                         External Process
 
 ---
 
+### 2.10 测试与评估机制（Testing & Evaluation Mechanism）
+
+由于 Coding Agent 同时包含确定性的程序逻辑与不确定性的 LLM 决策，因此需要从两个层面验证系统：
+
+| 维度 | Testing | Evaluation |
+| :--- | :--- | :--- |
+| 核心目标 | 验证系统逻辑的正确性 | 衡量 Agent 的任务完成能力 |
+| 验证方式 | 确定性断言 | 统计性实验 |
+| 主要指标 | 测试通过率、代码覆盖率 | 任务成功率、Token 消耗、耗时 |
+
+#### 测试隔离（Test Isolation）
+
+本项目使用 pytest 提供的 `tmp_path` 和 `monkeypatch` 构建独立的测试环境，避免文件操作污染真实项目及其他测试用例。
+
+```python
+def test_run_shell_pwd(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("builtins.input", lambda _: "y")
+
+    result = run_shell("pwd")
+
+    assert "Exit code: 0" in result
+    assert str(tmp_path) in result
+```
+
+其中，`tmp_path` 为每个测试提供独立的临时目录，`monkeypatch.chdir()` 将工作目录切换到该目录；`monkeypatch.setattr()` 用于替换 `input()` 等外部交互接口，使测试无需人工输入即可运行。
+
+测试用例应具备三个基本特征：
+
+- **独立性：** 不依赖其他测试的执行结果；
+- **可重复性：** 相同测试条件下能够获得一致的结果；
+- **顺序无关性：** 测试结果不依赖测试用例的执行顺序。
+
+#### 依赖注入与模拟测试（Dependency Injection & Test Double）
+
+本项目通过参数传递 LLM Client，而非在 Agent Loop 内部创建客户端：
+
+```python
+def run_agent(client, task, history, ...):
+    ...
+    response = call_model(client, history, ...)
+```
+
+测试时可以注入具有相同接口的模拟客户端：
+
+```python
+client = NS(
+    responses=NS(create=fake_create)
+)
+```
+
+```text
+                  Agent Loop
+                       │
+                   LLM Client
+                  /          \
+           Real Client    Fake Client
+                │              │
+            LLM API       Fixed Response
+```
+
+这种设计体现了**依赖注入（Dependency Injection）**的思想，使 Agent 运行逻辑与具体的 LLM 客户端解耦。
+
+通过预设模型响应，可以在不调用真实 LLM 的情况下验证工具调度、权限控制、状态更新及循环终止等机制，降低测试成本并提高测试的确定性。
+
+当前测试通过 `types.SimpleNamespace` 构造模拟响应，其 `responses.create` 接口与真实客户端保持一致，因此无需引入额外的 Mock 框架。
+
+#### 测试体系（Testing Strategy）
+
+测试不仅需要验证最终状态，还需要验证关键运行行为：
+
+| 验证方式 | 验证对象 |
+| :--- | :--- |
+| State Verification | 文件内容、变更记录、返回结果 |
+| Behavior Verification | 模型调用次数、用户确认次数、工具执行行为 |
+
+本项目通过 `assert` 进行状态与行为验证。例如在 `/apply` 工作流测试中，同时检查文件状态与交互行为：
+
+```python
+assert "Edit rejected by user" in result
+assert len(prompts) == len(answers)
+assert len(model_calls) == 1
+assert [path.read_text(encoding="utf-8") for path in paths] == [
+    f"value = {value}\n" for value in expected_values
+]
+```
+
+该断言组合验证了三点：拒绝修改后工作流立即停止、用户确认次数与预期一致、模型不再发起后续调用，且被拒绝的文件保持原始内容。
+
+同时，本项目通过 `@pytest.mark.parametrize` 覆盖不同输入场景，减少重复测试代码：
+
+```python
+@pytest.mark.parametrize(
+    ("answers", "expected_values"),
+    [
+        (["n"], [1, 1, 1]),
+        (["y", "n"], [2, 1, 1]),
+    ],
+)
+def test_apply_stops_after_rejected_edit(
+    tmp_path, monkeypatch, answers, expected_values
+):
+    ...
+```
+
+当前 `tests/` 目录包含 6 个测试文件、20 个测试用例，覆盖计算器基础逻辑、文件搜索、Shell 白名单与命令注入防护、`/apply` 的确认、拒绝与撤销，以及 `/repair` 的测试目录保护等机制。
+
+完整的 Coding Agent 测试体系可以采用经典的**测试金字塔（Test Pyramid）**：
+
+```text
+              /\
+             /  \
+            / E2E\
+           /------\
+          / Inte-  \
+         / gration  \
+        /------------\
+       / Unit Testing \
+      /________________\
+```
+
+| 测试层次 | 核心职责 |
+| :--- | :--- |
+| Unit Testing | 验证单个函数与模块 |
+| Integration Testing | 验证 Agent、Workflow 与 Tool System 的协作 |
+| End-to-End Testing | 验证真实 LLM 与完整系统的运行能力 |
+
+测试数量通常遵循单元测试多于集成测试、集成测试多于端到端测试的原则。
+
+模拟测试能够验证程序机制，但无法完全替代真实 LLM 环境下的端到端测试。
+
+#### Agent 评估（Agent Evaluation）
+
+对于具有不确定性的 Coding Agent，需要通过统一的 Benchmark 进行实验评估。
+
+| 评估指标 | 含义 |
+| :--- | :--- |
+| Success Rate | 任务完成成功率 |
+| Token Consumption | Token 消耗 |
+| Latency | 任务执行耗时 |
+| Tool Calls | 工具调用次数 |
+
+Agent 的性能评价不应仅关注任务成功率，还需要综合考虑资源消耗与执行效率，在效果与成本之间取得平衡。
+
+为了保证实验结果的可信度，应遵循以下原则：
+
+- **控制变量（Controlled Experiment）：** 固定基础 LLM、测试任务、运行环境及资源预算，公平比较不同 Agent 架构。
+- **消融实验（Ablation Study）：** 分别移除规划、错误恢复、双层循环等机制，分析各模块的独立贡献。
+- **重复实验（Repeated Trials）：** 对任务进行多次独立运行，报告均值与标准差，降低随机性对实验结论的影响。
+
+本项目已在 [docs/evaluation.md](./docs/evaluation.md) 中记录一组端到端评测：在独立 Git worktree 中启动 CLI，按预定义场景手动执行 `/plan`、`/apply`、`/repair` 与 `/undo`，并独立验证文件内容、Git 状态与回归测试结果，覆盖读取与解释、只读规划、拒绝或批准补丁、确认新建与删除、连续撤销、测试确认、修复闭环、部分批准、撤销冲突及 Shell 权限隔离等场景。
+
+阶段结论：E01–E15 共 15 个预定场景全部通过，配套回归测试为 20 个用例。该评测当前以人工判定与确定性断言相结合的方式运行，尚未形成自动化 Benchmark。
+
+> 评估的价值不仅在于证明 Agent 能够完成任务，更在于通过可重复的实验发现机制之间的差异。
+
+当前项目主要通过 pytest 验证程序机制，未来可进一步构建标准化 Benchmark，实现对 Agent 任务完成能力与资源效率的系统性评估：
+
+- 将评测场景脚本化，自动收集成功率、Token 消耗、耗时与工具调用次数；
+- 固定模型、任务与环境配置，支持不同 Agent 架构的横向对比；
+- 通过消融实验与重复实验量化各机制的独立贡献。
+
+> Testing 保证系统机制的正确性，Evaluation 衡量系统的实际能力。可靠的 AI Engineering 需要将确定性的软件测试与统计性的实验评估相结合。
+
+---
+
 核心源码：[agent.py](./agent.py)、[tools/schemas.py](./tools/schemas.py)、[tools/dispatcher.py](./tools/dispatcher.py)
 
 安全机制源码：[tools/file_ops.py](./tools/file_ops.py)、[tools/shell_ops.py](./tools/shell_ops.py)、[tools/pytest_ops.py](./tools/pytest_ops.py)、[workflows/repair.py](./workflows/repair.py)
@@ -810,3 +976,5 @@ Agent                         External Process
 工作流源码：[main.py](./main.py)、[workflows/plan.py](./workflows/plan.py)、[workflows/repair.py](./workflows/repair.py)、[workflows/apply.py](./workflows/apply.py)、[agent.py](./agent.py)
 
 变更管理源码：[main.py](./main.py)、[tools/change_log.py](./tools/change_log.py)、[tools/file_ops.py](./tools/file_ops.py)、[workflows/apply.py](./workflows/apply.py)
+
+测试与评估源码：[tests/](./tests/)、[agent.py](./agent.py)、[docs/evaluation.md](./docs/evaluation.md)
