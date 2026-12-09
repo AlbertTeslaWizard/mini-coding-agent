@@ -967,6 +967,114 @@ Agent 的性能评价不应仅关注任务成功率，还需要综合考虑资�
 
 > Testing 保证系统机制的正确性，Evaluation 衡量系统的实际能力。可靠的 AI Engineering 需要将确定性的软件测试与统计性的实验评估相结合。
 
+### 2.11 上下文工程（Context Engineering）
+
+2.2 节介绍了 History 的基本组织方式；本节进一步讨论在有限的上下文窗口与计算资源下，如何为 LLM 提供准确、相关且及时的决策信息。
+
+#### 上下文增长（Context Growth）
+
+当前 Agent Loop 在每次模型调用时传入完整 History。假设初始上下文长度为 $C_0$，每轮新增 $\Delta C$ 个 Token，则第 $n$ 轮的输入长度为：
+
+$$
+C_n = C_0 + (n-1)\Delta C
+$$
+
+前 $n$ 轮的累计输入 Token 数量为：
+
+$$
+T_n = nC_0 + \frac{n(n-1)}{2}\Delta C
+$$
+
+| 指标 | 表达式 | 增长阶 |
+| :--- | :--- | :--- |
+| 单轮上下文长度 | $C_n = C_0 + (n-1)\Delta C$ | $O(n)$ |
+| 累计输入 Token | $T_n = nC_0 + \dfrac{n(n-1)}{2}\Delta C$ | $O(n^2)$ |
+
+因此，单轮上下文长度呈 $O(n)$ 增长，累计输入 Token 数量呈 $O(n^2)$ 增长。
+
+即使 LLM 支持较大的上下文窗口，仍需通过上下文管理降低资源开销，减少无关信息对模型决策的干扰。
+
+#### 上下文隔离（Context Isolation）
+
+本项目采用共享与隔离相结合的上下文管理策略：
+
+| 工作流 | History 管理策略 |
+| :--- | :--- |
+| Default Agent | 会话内共享 |
+| Plan Workflow | 独立上下文 |
+| Apply Workflow | 独立上下文 |
+| Repair Workflow | 工作流内多轮修复共享 |
+
+`/plan` 与 `/apply` 通过 `PendingPlan` 显式传递原始任务和规划结果，而非共享完整 History：
+
+```python
+# /plan：保存原始任务与规划结果
+pending_plan = PendingPlan(task=command_task, text=text)
+
+# /apply：仅传递 PendingPlan，工作流内部使用全新的 History
+answer = apply_workflow(client=client, plan=pending_plan, changes=apply_changes)
+```
+
+`/repair` 内部共享 History，使 Agent 能够利用此前的修复经验与失败反馈：
+
+```python
+# /repair：同一工作流内的多次修复共享 History
+history = []
+
+for attempt in range(1, max_attempts + 1):
+    agent_answer = run_agent(..., history=history, ...)
+```
+
+> 上下文隔离降低任务间的信息干扰，上下文共享则有利于连续任务中的知识复用。
+
+#### 上下文压缩（Context Compaction）
+
+常见的上下文压缩策略包括：
+
+| 策略 | 核心思想 | 局限性 |
+| :--- | :--- | :--- |
+| Sliding Window | 保留近期历史 | 可能丢失早期关键信息 |
+| Summarization | 将历史压缩为摘要 | 可能产生信息丢失或失真 |
+| Selective Retention | 按任务相关性筛选信息 | 需要判断信息的重要程度 |
+
+未来可采用混合压缩策略：
+
+- 完整保留原始任务与关键约束；
+- 尽可能保留近期操作及环境反馈；
+- 对早期和中期历史进行摘要与选择性压缩；
+- 保证工具调用与执行结果之间的协议完整性。
+
+#### 上下文状态一致性（Context Consistency）
+
+History 记录的是历史观察结果，并不一定代表外部环境的当前状态。当同一文件经过多次读取与修改时，旧版本内容可能干扰 LLM 的决策。
+
+未来可以通过 `FileStateCache` 管理最近一次观察到的文件状态，并结合内容哈希等机制检测外部变更。在执行敏感操作前重新验证文件状态，发现冲突时暂停操作并重新读取。
+
+压缩或删除历史记录时，还需要维护 `function_call` 与 `function_call_output` 的对应关系，避免破坏工具调用协议。
+
+| 状态来源 | 特点 | 使用建议 |
+| :--- | :--- | :--- |
+| History 中的文件内容 | 历史观察，可能已经过期 | 修改前重新读取 |
+| 当前文件系统 | 外部环境的真实状态 | 敏感操作前验证 |
+| FileStateCache（未来） | 最近一次观察 + 内容哈希 | 检测变更与冲突 |
+
+> 当历史上下文与实际环境发生冲突时，应以经过验证的当前环境状态为准。
+
+#### 记忆管理（Memory Management）
+
+| 概念 | 核心职责 |
+| :--- | :--- |
+| History | 记录交互与工具调用历史 |
+| Short-term Memory | 维护当前任务的工作状态 |
+| Long-term Memory | 持久化项目知识、用户偏好与历史经验 |
+| Context Window | 承载当前模型调用的实际输入 |
+
+长期记忆无需保存所有历史交互，而应选择具有长期价值的信息进行持久化，并在需要时检索、验证及注入上下文。
+
+当前项目尚未实现自动上下文压缩、文件状态缓存及跨会话长期记忆，这些机制可作为未来的扩展方向。
+
+> 上下文工程的核心并非向 LLM 提供尽可能多的信息，而是在有限的资源预算下，为其提供最有价值的信息。
+
 ---
 
 核心源码：[agent.py](./agent.py)、[tools/schemas.py](./tools/schemas.py)、[tools/dispatcher.py](./tools/dispatcher.py)
@@ -978,3 +1086,5 @@ Agent 的性能评价不应仅关注任务成功率，还需要综合考虑资�
 变更管理源码：[main.py](./main.py)、[tools/change_log.py](./tools/change_log.py)、[tools/file_ops.py](./tools/file_ops.py)、[workflows/apply.py](./workflows/apply.py)
 
 测试与评估源码：[tests/](./tests/)、[agent.py](./agent.py)、[docs/evaluation.md](./docs/evaluation.md)
+
+上下文工程源码：[agent.py](./agent.py)、[main.py](./main.py)、[workflows/plan.py](./workflows/plan.py)、[workflows/apply.py](./workflows/apply.py)、[workflows/repair.py](./workflows/repair.py)
