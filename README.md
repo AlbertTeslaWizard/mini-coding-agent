@@ -1075,6 +1075,156 @@ History 记录的是历史观察结果，并不一定代表外部环境的当前
 
 > 上下文工程的核心并非向 LLM 提供尽可能多的信息，而是在有限的资源预算下，为其提供最有价值的信息。
 
+### 2.12 整体软件架构（Software Architecture）
+
+本项目采用模块化单体架构（Modular Monolith），通过模块划分、职责分离与接口协作，提高系统的可维护性、可扩展性及可测试性。
+
+#### 模块化设计与关注点分离（Modularity & Separation of Concerns）
+
+从逻辑职责上，系统可以划分为以下层次：
+
+```text
+              Presentation Layer
+                  main.py
+                     │
+               Workflow Layer
+                 workflows/
+                     │
+                 Agent Core
+                  agent.py
+                     │
+                 Tool Layer
+                   tools/
+                     │
+                Environment
+        File System / Shell / pytest / Git
+```
+
+| 层次 | 对应模块 | 核心职责 |
+| :--- | :--- | :--- |
+| 交互层 | `main.py` | 用户交互、命令解析与会话状态管理 |
+| 工作流层 | `workflows/` | 流程编排、任务控制与结果验证 |
+| Agent 核心层 | `agent.py` | 模型决策、循环控制与上下文管理 |
+| 工具层 | `tools/` | 工具定义、调度与具体执行 |
+| 外部环境 | File System / Shell / Git / pytest | 提供执行环境与客观反馈 |
+
+上述结构为逻辑分层，而非严格的单向依赖架构。当前交互层与工作流层也可以直接调用部分工具。
+
+模块化设计有利于降低代码修改范围、支持多人协作、减少开发冲突，并提高模块的独立测试能力。但过度拆分也会增加接口数量、通信成本与维护复杂度。
+
+> 模块化设计的目标不是增加模块数量，而是建立合理的职责边界。
+
+#### 高内聚与低耦合（High Cohesion & Low Coupling）
+
+- **高内聚（High Cohesion）：** 将紧密相关的功能组织在同一模块中。
+- **低耦合（Low Coupling）：** 通过稳定的接口减少模块之间的实现依赖。
+
+本项目将文件操作、Shell 执行、测试执行及工具调度分别封装，使 Agent Core 无需了解各工具的内部实现。
+
+在接口及行为契约保持稳定的情况下，工具内部实现的修改通常不需要影响 Agent Loop。
+
+低耦合并不意味着消除所有依赖，而是减少不必要的依赖。
+
+#### 交互与核心逻辑解耦（Presentation Decoupling）
+
+当前项目仍在 Agent Core 和工具实现中直接使用 `print()` 与 `input()`，因此核心逻辑尚未完全独立于 CLI。
+
+未来可以通过统一的交互接口、回调函数或事件机制，将日志输出、执行进度及人工确认与核心逻辑解耦。
+
+```text
+      CLI       Web       IDE
+       │         │         │
+       └─────────┼─────────┘
+                 │
+        Interaction Interface
+                 │
+             Agent Core
+                 │
+             Tool System
+```
+
+通过交互层与核心逻辑分离，同一套 Agent Core 可以服务于不同的客户端，而无需重复实现核心机制。
+
+#### 依赖注入与依赖倒置（DI & DIP）
+
+当前项目通过参数传递 LLM Client：
+
+```python
+def run_agent(client, task, history, ...):
+    response = call_model(client, history, ...)
+```
+
+这种方式体现了依赖注入（Dependency Injection），使客户端的创建与使用相互分离，并支持模拟测试。
+
+但 `call_model()` 仍依赖 `client.responses.create()`，尚未完全消除对具体 API 协议的依赖。
+
+| 概念 | 核心思想 |
+| :--- | :--- |
+| Dependency Injection（DI） | 从外部提供依赖，而非在模块内部创建 |
+| Dependency Inversion（DIP） | 高层与低层模块依赖稳定的抽象接口 |
+| Adapter Pattern | 将不同外部接口转换为统一的内部接口 |
+
+未来可以引入统一的 `LLMProvider` 接口，由不同供应商的 Adapter 处理消息格式、工具调用及响应转换。
+
+```text
+              Agent Core
+                   │
+              LLMProvider
+                   ▲
+       ┌───────────┼───────────┐
+       │           │           │
+    OpenAI       Claude      Gemini
+    Adapter      Adapter     Adapter
+```
+
+在统一接口能够表达所需能力的前提下，新增模型供应商无需修改 Agent Loop。
+
+当前项目规模较小，暂不引入完整的 Provider 抽象层，而是根据实际扩展需求逐步演进。
+
+#### 状态管理与有限状态机（State Management & FSM）
+
+当前项目通过以下变量维护会话与工作流状态：
+
+| 状态变量 | 核心职责 |
+| :--- | :--- |
+| `history` | 维护会话上下文 |
+| `pending_plan` | 保存待执行的实施计划 |
+| `apply_changes` | 保存已执行的文件变更 |
+
+其中，通过判断 `pending_plan is None` 限制 `/apply` 的执行，体现了隐式状态管理的思想。
+
+未来可以通过有限状态机（Finite State Machine，FSM）显式定义工作流状态及合法的状态转换。
+
+```text
+               IDLE
+                 │ /plan
+                 ▼
+              PLANNING
+                 │ 规划成功
+                 ▼
+              PLAN_READY
+                 │ /apply
+                 ▼
+              APPLYING
+                 │
+       ┌─────────┼─────────┐
+       ▼         ▼         ▼
+   COMPLETED   FAILED   CANCELLED
+```
+
+对于部分文件已经修改、后续操作被取消的情况，可以分别记录工作流终止原因与实际执行进度，避免将取消、失败和部分完成混为一谈。
+
+显式状态机具有以下优势：
+
+- 明确合法的状态转换，避免非法操作；
+- 集中管理复杂的工作流状态；
+- 提高状态转换的可测试性与可追踪性；
+- 为暂停、恢复、Checkpoint 和异步执行提供基础。
+
+当前项目尚未实现显式有限状态机，可在工作流复杂度进一步提高时引入。
+
+> 良好的软件架构并非追求最复杂的抽象，而是在当前复杂度与未来扩展需求之间取得平衡。
+
 ---
 
 核心源码：[agent.py](./agent.py)、[tools/schemas.py](./tools/schemas.py)、[tools/dispatcher.py](./tools/dispatcher.py)
@@ -1088,3 +1238,5 @@ History 记录的是历史观察结果，并不一定代表外部环境的当前
 测试与评估源码：[tests/](./tests/)、[agent.py](./agent.py)、[docs/evaluation.md](./docs/evaluation.md)
 
 上下文工程源码：[agent.py](./agent.py)、[main.py](./main.py)、[workflows/plan.py](./workflows/plan.py)、[workflows/apply.py](./workflows/apply.py)、[workflows/repair.py](./workflows/repair.py)
+
+整体架构源码：[main.py](./main.py)、[agent.py](./agent.py)、[tools/](./tools/)、[workflows/](./workflows/)
