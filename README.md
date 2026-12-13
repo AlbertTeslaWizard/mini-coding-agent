@@ -1225,6 +1225,181 @@ def run_agent(client, task, history, ...):
 
 > 良好的软件架构并非追求最复杂的抽象，而是在当前复杂度与未来扩展需求之间取得平衡。
 
+### 2.13 系统可靠性与可观测性（Reliability & Observability）
+
+可靠的 Coding Agent 不仅需要具备任务执行能力，还需要能够识别异常、控制资源消耗、定位运行问题，并在发生故障时安全恢复。
+
+#### 结构化错误处理（Structured Error Handling）
+
+当前工具系统主要通过字符串返回执行结果及错误信息：
+
+```python
+return f"Error: Tool execution failed: {e}"
+```
+
+这种方式实现简单，便于 LLM 理解，但不利于程序确定性地识别错误类型及执行恢复策略。
+
+当前项目已对少量关键错误做了确定性识别：文件修改被用户拒绝时，`tools/file_ops.py` 返回固定错误字符串，`agent.py` 通过 `FILE_CHANGE_REJECTIONS` 精确匹配该结果，从而在 `/apply` 中立即终止工作流，而不是继续把错误交给模型反复尝试。
+
+```python
+FILE_CHANGE_REJECTIONS = {
+    ("edit_file", EDIT_REJECTED),
+    ("write_file", CREATE_REJECTED),
+    ("delete_file", DELETE_REJECTED),
+}
+```
+
+但这一机制依赖字符串精确匹配，属于特例处理。未来可以引入统一的结构化结果：
+
+```python
+@dataclass
+class ToolResult:
+    success: bool
+    output: str
+    error_code: str | None = None
+    retryable: bool = False
+```
+
+不同类型的错误应采用不同的处理策略：
+
+| 错误类型 | 处理策略 |
+| :--- | :--- |
+| 文件不存在 | 返回 Agent，重新定位文件 |
+| 参数不合法 | 返回 Agent，修正参数 |
+| 网络超时 | 有限次数重试 |
+| API Key 无效 | 停止任务并通知用户 |
+| 权限不足 | 拒绝操作或请求合法授权 |
+
+> LLM 负责分析与决策，确定性程序负责异常分类、策略执行与安全兜底。
+
+#### 重试与幂等性（Retry & Idempotency）
+
+当前项目通过 SDK 的 `max_retries=5` 和 `timeout=60.0` 提供基础的 API 请求重试与超时控制。
+
+然而，并非所有失败操作都适合自动重试。幂等性描述了同一操作重复执行时，对目标状态产生的最终效果是否一致。
+
+| 操作 | 通常具有幂等性 |
+| :--- | :---: |
+| 读取文件 | 是 |
+| 删除指定文件 | 是 |
+| 使用相同内容覆盖文件 | 是 |
+| 追加文件内容 | 否 |
+| 执行任意 Shell 命令 | 不一定 |
+
+上述幂等性仅针对目标状态，不代表重复执行的返回值及其他副作用完全一致。
+
+未来可以通过 `operation_id` 和持久化执行状态识别已经完成的操作，降低重复执行风险。
+
+但是，如果文件修改与执行状态记录不具备原子性，程序仍可能在两者之间崩溃，因此仅依赖操作 ID 无法保证操作恰好执行一次。
+
+#### 资源预算管理（Resource Budget Management）
+
+当前项目通过 `max_steps`、`max_attempts`、`max_retries` 和 `timeout` 限制部分运行资源。
+
+| 限制参数 | 作用位置 | 当前取值 |
+| :--- | :--- | :--- |
+| `max_steps` | Agent Loop 迭代上限 | 默认 10，工作流传入 8 |
+| `max_attempts` | Repair 修复轮次上限 | 3 |
+| `max_retries` | SDK 请求重试次数 | 5 |
+| `timeout` | SDK 请求超时 | 60.0 秒 |
+| 子进程超时 | Shell / pytest / Git | 15 / 30 / 5 秒 |
+
+由于每轮模型调用的 Token 消耗、工具调用次数及执行耗时可能不同，仅限制迭代次数无法充分控制实际运行成本。
+
+未来可以引入统一的资源预算：
+
+```python
+@dataclass
+class AgentBudget:
+    max_steps: int = 10
+    max_tokens: int = 100_000
+    max_tool_calls: int = 50
+    max_seconds: float = 300.0
+```
+
+上述数值为设计示例，并非当前项目配置。
+
+当任意硬预算耗尽时，系统应停止发起新的任务操作，并保留当前执行状态。若需要继续执行，应由用户明确授权追加预算。
+
+对于多 Agent 系统，可以采用全局预算与子 Agent 局部预算相结合的方式，避免并行任务导致整体资源失控。
+
+#### 系统可观测性（Observability）
+
+当前项目通过 `print()` 输出 Agent Step、工具名称、调用参数及执行结果，提供基础的运行调试能力。
+
+完整的可观测性体系通常包含三个部分：
+
+| 组成部分 | 核心职责 | 示例 |
+| :--- | :--- | :--- |
+| Logs | 记录运行事件 | 工具失败、用户拒绝 |
+| Metrics | 统计系统运行指标 | 成功率、Token 消耗、耗时 |
+| Traces | 追踪完整调用链路 | Workflow → Agent → LLM → Tool |
+
+三者相互补充：
+
+```text
+Metrics → 发现问题
+Traces  → 定位问题
+Logs    → 分析问题
+```
+
+当前项目已通过 `SESSION_ID` 标识进程内的会话，并将其作为 `x-opencode-session` 请求头传递给模型服务，便于在同一次运行的不同请求之间建立关联。
+
+未来可以进一步引入 Task ID、Trace ID 和 Span ID，关联不同粒度的运行事件。
+
+日志管理应遵循以下原则：
+
+- 使用结构化日志，便于检索和统计；
+- 对 API Key、敏感源码及用户隐私进行过滤或脱敏；
+- 避免无条件记录完整 Prompt 和工具输入输出；
+- 通过日志采样、轮转及保留期限控制存储开销。
+
+#### 故障恢复与断点续执行（Fault Recovery & Resume）
+
+当前项目主要通过内存维护 History、PendingPlan 和 FileChange。程序异常退出后，任务执行状态可能丢失，但已经完成的文件修改仍然存在。
+
+未来可以通过 Checkpoint 持久化关键运行状态：
+
+| 记录内容 | 作用 |
+| :--- | :--- |
+| Task ID | 标识待恢复任务 |
+| Execution State | 保存当前执行阶段 |
+| History | 恢复必要的上下文 |
+| Operation Records | 识别已完成和待执行操作 |
+| Remaining Budget | 恢复剩余资源预算 |
+
+Checkpoint 与其他状态管理机制具有不同职责：
+
+| 机制 | 核心职责 |
+| :--- | :--- |
+| History | 保存交互过程 |
+| Long-term Memory | 保存长期知识与经验 |
+| Snapshot | 保存特定时刻的文件状态 |
+| Checkpoint | 保存可用于恢复任务的执行状态 |
+
+恢复任务之前，需要检查 Checkpoint 与实际文件系统的一致性，避免重复执行、遗漏操作或覆盖外部修改。
+
+```text
+Load Checkpoint
+       │
+       ▼
+Validate Environment
+       │
+  State Consistent?
+    ┌──┴──┐
+   Yes    No
+    │      │
+  Resume  Reconcile / Replan
+```
+
+一致性校验在项目中已有雏形：`/undo` 在执行撤销前会比对文件当前内容与 `FileChange.after`，若文件在 `/apply` 之后被外部修改则拒绝撤销。
+
+Checkpoint 保存频率需要在恢复粒度与存储开销之间取得平衡。对于具有副作用的关键操作，应结合持久化操作日志、状态校验及崩溃恢复协议，降低状态不一致的风险。
+
+当前项目尚未实现统一的结构化错误、全局资源预算、完整可观测性体系及持久化 Checkpoint，这些机制可作为未来的扩展方向。
+
+> 可靠性关注系统如何正确应对失败，可观测性关注系统为何发生失败。两者共同构成成熟 Agent 系统的工程基础。
+
 ---
 
 核心源码：[agent.py](./agent.py)、[tools/schemas.py](./tools/schemas.py)、[tools/dispatcher.py](./tools/dispatcher.py)
@@ -1240,3 +1415,5 @@ def run_agent(client, task, history, ...):
 上下文工程源码：[agent.py](./agent.py)、[main.py](./main.py)、[workflows/plan.py](./workflows/plan.py)、[workflows/apply.py](./workflows/apply.py)、[workflows/repair.py](./workflows/repair.py)
 
 整体架构源码：[main.py](./main.py)、[agent.py](./agent.py)、[tools/](./tools/)、[workflows/](./workflows/)
+
+可靠性与可观测性源码：[main.py](./main.py)、[agent.py](./agent.py)、[tools/dispatcher.py](./tools/dispatcher.py)、[tools/file_ops.py](./tools/file_ops.py)、[tools/change_log.py](./tools/change_log.py)
