@@ -1400,6 +1400,74 @@ Checkpoint 保存频率需要在恢复粒度与存储开销之间取得平衡。
 
 > 可靠性关注系统如何正确应对失败，可观测性关注系统为何发生失败。两者共同构成成熟 Agent 系统的工程基础。
 
+### 2.14 Agent 编排与多智能体系统（Agent Orchestration & Multi-Agent Systems）
+
+#### 单智能体与多智能体（Single-Agent & Multi-Agent）
+
+当前项目采用单 Agent 架构，`/plan`、`/apply` 和 `/repair` 复用 `run_agent()`，通过不同任务指令、工具权限和 History 实现职责划分。
+
+多 Agent 系统可以由 Orchestrator（编排器）负责任务分解、角色分配、依赖调度和结果汇总。各 Agent 可以使用相同的 LLM，通过不同的指令、上下文和工具权限实现专业化。
+
+| 架构 | 优势 | 局限性 |
+| :--- | :--- | :--- |
+| Single-Agent | 实现简单、协调成本低 | 复杂任务的上下文负担较大 |
+| Multi-Agent | 职责分离、并行执行、独立审查 | 通信开销、状态一致性、资源消耗与协作冲突 |
+
+#### 任务分解与依赖调度（Task Decomposition & Scheduling）
+
+复杂任务可表示为有向无环图（DAG），通过拓扑排序与依赖状态确定可执行任务。
+
+```text
+A (2 min) → B (4 min) ──┐
+                        ├→ D (2 min) → E (2 min)
+C (3 min) ──────────────┘
+```
+
+忽略调度开销且资源充足时，串行执行耗时 13 分钟，最优并行执行耗时 10 分钟，由关键路径 A → B → D → E 决定。
+
+任务失败时，应阻止依赖其成功结果的后续任务，允许无依赖任务继续执行，并根据失败原因选择重试、重新规划或终止。同时需要检查共享资源冲突，而非仅依赖 DAG 判断任务能否并行。
+
+#### 编排模式（Orchestration Patterns）
+
+| 模式 | 核心思想 |
+| :--- | :--- |
+| Sequential | 按顺序执行并传递结果 |
+| Parallel | 并行执行独立子任务并汇总结果 |
+| Supervisor | 由监督者动态分配任务并协调执行 |
+| Evaluator-Optimizer | 根据评估反馈反复优化结果 |
+
+当前 `/plan` → `/apply` 体现了串行编排思想，`/repair` 则具备评估优化闭环，其 Evaluator 为确定性的 pytest，而非独立 LLM Agent。
+
+Reviewer Agent 可以补充测试覆盖不足、代码质量及安全性检查，但其判断不能替代客观验证；测试通过也不代表所有需求均已满足。
+
+固定工作流具有可预测性与可测试性，动态编排具有更高灵活性，但应由确定性程序约束权限、资源预算和终止条件。
+
+#### Agent 间通信（Agent Communication）
+
+相比共享完整 History，多 Agent 可采用独立上下文与结构化消息传递相结合的方式，减少上下文膨胀、角色干扰及并发状态冲突。
+
+结构化消息可包含 `task_id`、`sender`、`receiver`、`status`、`content` 和 `artifacts` 等字段，便于程序验证与调度，但仍需验证消息内容的正确性。
+
+当前 `PendingPlan` 已体现显式信息传递的思想：规划与执行工作流使用独立 History，仅传递原始任务和规划结果。涉及文件修改时，应重新读取并验证当前文件状态，而非直接依赖历史观察。
+
+#### 权限隔离与并发控制（Permission Isolation & Concurrency Control）
+
+多 Agent 系统可以复用 `allowed_tools` 实现角色级最小权限控制，但工具权限无法解决合法写入之间的并发冲突。
+
+| 机制 | 核心思想 | 局限性 |
+| :--- | :--- | :--- |
+| File Lock | 对共享文件的修改过程加锁 | 竞争、等待及死锁风险 |
+| Optimistic Lock | 基于文件版本或哈希进行条件写入 | 冲突时需要重新读取与重试 |
+| Git Worktree | 在独立工作目录中开发 | 合并时仍可能发生冲突 |
+| Centralized Writer | 统一验证并应用各 Agent 提交的补丁 | 可能形成调度瓶颈 |
+
+权限策略应由 Orchestrator 或独立的确定性安全层集中管理，并在工具执行阶段强制校验。独立任务测试通过不代表合并结果正确，因此集成后仍需进行回归测试与必要的人工审查。
+
+当前项目尚未实现独立子 Agent、DAG 调度及并发写入协调机制。考虑到项目规模与工程复杂度，现阶段保留单 Agent 架构，将多 Agent 编排作为未来扩展方向。
+
+> 多 Agent 的价值不在于增加 Agent 数量，而在于通过合理的任务分解、职责划分、上下文隔离及协同机制提高复杂任务的执行能力。
+
+
 ---
 
 核心源码：[agent.py](./agent.py)、[tools/schemas.py](./tools/schemas.py)、[tools/dispatcher.py](./tools/dispatcher.py)
@@ -1417,3 +1485,5 @@ Checkpoint 保存频率需要在恢复粒度与存储开销之间取得平衡。
 整体架构源码：[main.py](./main.py)、[agent.py](./agent.py)、[tools/](./tools/)、[workflows/](./workflows/)
 
 可靠性与可观测性源码：[main.py](./main.py)、[agent.py](./agent.py)、[tools/dispatcher.py](./tools/dispatcher.py)、[tools/file_ops.py](./tools/file_ops.py)、[tools/change_log.py](./tools/change_log.py)
+
+Agent 编排相关源码：[agent.py](./agent.py)、[main.py](./main.py)、[workflows/plan.py](./workflows/plan.py)、[workflows/apply.py](./workflows/apply.py)、[workflows/repair.py](./workflows/repair.py)
