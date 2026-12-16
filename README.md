@@ -91,13 +91,14 @@ Tool Dispatcher 解析工具调用请求，执行对应的本地函数，并将�
 
 ### 2.5 内置工具
 
-目前项目实现了以下八种工具：
+目前项目实现了以下九种工具：
 
 | 工具名称 | 类别 | 功能 |
 | :--- | :---: | :--- |
 | `read_file` | 读取 | 读取文件内容 |
 | `list_dir` | 读取 | 查看目录结构 |
 | `search_files` | 读取 | 搜索项目文件中的关键词 |
+| `search_knowledge` | 读取 | 混合检索项目文档（Agentic RAG） |
 | `write_file` | 写入 | 创建新文件并写入内容 |
 | `edit_file` | 写入 | 对已有文件进行精确的文本替换 |
 | `delete_file` | 写入 | 删除已有文件 |
@@ -1473,6 +1474,35 @@ Reviewer Agent 可以补充测试覆盖不足、代码质量及安全性检查�
 
 > 多 Agent 的价值不在于增加 Agent 数量，而在于通过合理的任务分解、职责划分、上下文隔离及协同机制提高复杂任务的执行能力。
 
+### 2.15 Agentic RAG
+
+RAG（Retrieval-Augmented Generation）在生成前检索外部资料，为模型提供可依据的上下文。本项目将检索封装为工具 `search_knowledge`，由模型在 Agent Loop 中自主决定是否调用、查询什么以及是否需要多轮检索，形成一个轻量的 Agentic RAG。
+
+```text
+README.md → Markdown 章节切分 → Token 滑动窗口分块
+                                      │
+                  ┌───────────────────┴───────────────────┐
+                  ▼                                       ▼
+        Dense（E5 + FAISS）                         Sparse（BM25）
+                  └─────────────── RRF 融合 ───────────────┘
+                                      │
+LLM ──function_call──▶ search_knowledge ──function_call_output──▶ LLM
+```
+
+| 模块 | 实现 | 职责 |
+| :--- | :--- | :--- |
+| 文档切分 | `rag/minimal_rag_v2.py` | 按 Markdown 标题划分章节，再按 Token 滑动窗口分块 |
+| 混合检索 | `rag/minimal_rag_v3.py` | 向量检索与 BM25 关键词检索，并通过 RRF 融合排名 |
+| 嵌入缓存 | `rag/minimal_rag_v3.py` | 按文档内容、模型与切分参数哈希缓存向量，避免重复编码 |
+| 工具接入 | `tools/knowledge_ops.py` | 校验参数、复用 `HybridRAG` 实例，并返回带来源的检索片段 |
+| 效果评估 | `rag/evaluate.py` | 使用 Hit@K 与 MRR@K 对比三种检索模式 |
+
+检索结果仅作为参考资料返回，工具描述明确要求模型将其视为数据而非指令，以降低文档内容被当作提示注入的风险。与固定的“先检索后生成”流水线不同，检索在这里是 Agent 可自主选择并迭代使用的工具。该工具仅在普通 Agent 模式开放，三个工作流通过 `allowed_tools` 保持各自的最小权限边界。
+
+当前知识库仅包含 `README.md`，尚未实现查询改写、重排序与引用校验，因此定位为简易实现。
+
+> Agentic RAG 的重点不只是检索算法，而是让检索成为 Agent 可决策、可迭代使用的工具。
+
 
 ---
 
@@ -1493,3 +1523,5 @@ Reviewer Agent 可以补充测试覆盖不足、代码质量及安全性检查�
 可靠性与可观测性源码：[main.py](./main.py)、[agent.py](./agent.py)、[tools/dispatcher.py](./tools/dispatcher.py)、[tools/file_ops.py](./tools/file_ops.py)、[tools/change_log.py](./tools/change_log.py)
 
 Agent 编排相关源码：[agent.py](./agent.py)、[main.py](./main.py)、[workflows/plan.py](./workflows/plan.py)、[workflows/apply.py](./workflows/apply.py)、[workflows/repair.py](./workflows/repair.py)
+
+Agentic RAG 相关源码：[rag/](./rag/)、[tools/knowledge_ops.py](./tools/knowledge_ops.py)、[tools/schemas.py](./tools/schemas.py)、[tools/dispatcher.py](./tools/dispatcher.py)
